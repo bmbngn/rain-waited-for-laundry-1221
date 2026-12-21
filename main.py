@@ -1,422 +1,433 @@
 #!/usr/bin/env python3
-"""The Rain Waited for the Laundry.
+"""It Rained Only on the Laundry.
 
-One 1024x1024 frame, no words: a big white shirt and bright socks have
-just gone onto a diagonal clothesline under a cheerful sun -- except for
-one small, dark, suspiciously well-aimed cloud parked directly over the
-laundry, dropping its first fat raindrops onto the shirt while the owner
-stares at it, clothespin still in hand, realizing the sky waited for
-exactly this moment.
+One square picture, drawn entirely with the Python standard library:
+the exact second rain starts on laundry that was just hung out.
 
-Stdlib only (zlib + struct PNG encoder), fully deterministic: the scene
-is rasterised at 2x and box-downsampled, so two runs are byte-identical.
-Writes /output/entry.png (falls back to ./entry.png locally).
+The angle, chosen to be unmistakable at thumbnail size:
+  * The weather has a ruler-straight edge. The left of the frame is a
+    dry, sunny yard -- blue sky, a grinning sun, green grass, a cat
+    watching safely from the porch. From one vertical line rightward
+    it is pouring: grey sky, dark wet grass, puddles, splashes.
+  * That line falls exactly on the clothesline. The owner stands in
+    sunshine on a stool, frozen mid-reach, pinning the very last sock
+    onto the line -- and the sock, his hand and every garment already
+    hung on the far side are inside the rain, while he and the dry
+    clothes behind him stay in the sun.
+  * Deliberately absent: the saturated angle of a single dark cloud
+    parked over the laundry. There is no cloud blob at all; the rain
+    falls out of a straight-edged grey half-sky, which is the joke --
+    the sky is not unlucky, it is aiming.
+  * Dry clothes on the sunny side flutter bright and stiff; the same
+    line's far-side clothes hang dark, heavy and dripping. The owner's
+    shocked face, the clothespin still in his other hand and the full
+    laundry basket at his feet tell the timing without any label.
+
+Rendering: shapes are rasterised on a 2048x2048 supersampled buffer
+(scanline spans, standard library only), box-downsampled to 1024x1024,
+and encoded as PNG by a small hand-rolled encoder. The rain pattern is
+placed by fixed arithmetic, so the output is fully deterministic:
+no randomness, no clock, no files read, no third-party imports.
 """
 
+import binascii
 import math
 import os
 import struct
 import zlib
 
-SS = 2                 # supersampling factor for smooth edges
-W = H = 1024
-CW, CH = W * SS, H * SS
-
-# Palette: bright, saturated, high contrast (thumbnail-first).
-SKY_TOP = (64, 170, 240)
-SKY_MID = (130, 212, 250)
-SKY_LOW = (205, 240, 252)
-SUN = (255, 205, 40)
-SUN_CORE = (255, 228, 110)
-CLOUD_DARK = (52, 62, 92)
-CLOUD_MID = (68, 80, 112)
-CLOUD_RIM = (110, 124, 160)
-RAIN = (30, 110, 235)
-RAIN_LIGHT = (110, 190, 255)
-GRASS = (74, 190, 84)
-GRASS_DARK = (46, 150, 62)
-POLE = (120, 74, 40)
-ROPE = (60, 48, 40)
-SHIRT = (255, 255, 255)
-SHIRT_SHADE = (214, 230, 245)
-SHIRT_LINE = (70, 96, 130)
-WET = (150, 205, 250)
-SKIN = (255, 196, 150)
-SKIN_SHADE = (240, 168, 118)
-HAIR = (70, 42, 28)
-INK = (38, 32, 40)
-OWNER_TOP = (238, 84, 70)
-OWNER_TOP_DARK = (205, 58, 48)
-PIN = (255, 170, 30)
+SS = 2
+SIZE = 1024
+W = SIZE * SS
+H = SIZE * SS
+BUF = bytearray(W * H * 3)
 
 
-class Canvas:
-    """Tiny RGB framebuffer with scanline-span primitives."""
-
-    def __init__(self, w, h):
-        self.w, self.h = w, h
-        self.px = bytearray(w * h * 3)
-
-    def span(self, y, x0, x1, color):
-        if y < 0 or y >= self.h:
-            return
-        x0 = max(0, int(x0))
-        x1 = min(self.w - 1, int(x1))
-        if x1 < x0:
-            return
-        i = (y * self.w + x0) * 3
-        n = x1 - x0 + 1
-        self.px[i:i + n * 3] = bytes(color) * n
-
-    def rect(self, x, y, w, h, color):
-        for yy in range(int(y), int(y + h)):
-            self.span(yy, x, x + w - 1, color)
-
-    def ellipse(self, cx, cy, rx, ry, color):
-        for yy in range(int(cy - ry), int(cy + ry) + 1):
-            t = (yy - cy) / ry
-            if abs(t) > 1:
-                continue
-            dx = rx * math.sqrt(1 - t * t)
-            self.span(yy, cx - dx, cx + dx, color)
-
-    def circle(self, cx, cy, r, color):
-        self.ellipse(cx, cy, r, r, color)
-
-    def polygon(self, pts, color):
-        ys = [p[1] for p in pts]
-        for yy in range(int(min(ys)), int(max(ys)) + 1):
-            nodes = []
-            for i in range(len(pts)):
-                x0, y0 = pts[i]
-                x1, y1 = pts[(i + 1) % len(pts)]
-                if (y0 <= yy < y1) or (y1 <= yy < y0):
-                    nodes.append(x0 + (yy - y0) * (x1 - x0) / (y1 - y0))
-            nodes.sort()
-            for i in range(0, len(nodes) - 1, 2):
-                self.span(yy, nodes[i], nodes[i + 1], color)
-
-    def line(self, x0, y0, x1, y1, width, color):
-        steps = max(2, int(math.hypot(x1 - x0, y1 - y0) / 2))
-        r = width / 2
-        for i in range(steps + 1):
-            t = i / steps
-            self.circle(x0 + (x1 - x0) * t, y0 + (y1 - y0) * t, r, color)
-
-    def outline_ellipse(self, cx, cy, rx, ry, width, color):
-        steps = 220
-        prev = None
-        for i in range(steps + 1):
-            a = 2 * math.pi * i / steps
-            p = (cx + rx * math.cos(a), cy + ry * math.sin(a))
-            if prev:
-                self.line(prev[0], prev[1], p[0], p[1], width, color)
-            prev = p
+def _span(y, x0, x1, rgb):
+    if y < 0 or y >= H:
+        return
+    x0 = max(0, int(x0))
+    x1 = min(W - 1, int(x1))
+    if x1 < x0:
+        return
+    base = (y * W + x0) * 3
+    BUF[base:base + (x1 - x0 + 1) * 3] = bytes(rgb) * (x1 - x0 + 1)
 
 
-def s(v):
-    """Scale a design coordinate (1024 space) to the supersampled canvas."""
-    return v * SS
+def rect(x, y, w, h, rgb):
+    for yy in range(int(y * SS), int((y + h) * SS)):
+        _span(yy, x * SS, (x + w) * SS - 1, rgb)
 
 
-def lerp(a, b, t):
-    return tuple(int(a[i] + (b[i] - a[i]) * t) for i in range(3))
+def vgrad(x, y, w, h, top, bottom):
+    rows = int(h * SS)
+    for i in range(rows):
+        t = i / max(1, rows - 1)
+        rgb = tuple(int(top[c] + (bottom[c] - top[c]) * t) for c in range(3))
+        _span(int(y * SS) + i, x * SS, (x + w) * SS - 1, rgb)
 
 
-def draw_sky(c):
-    for y in range(1024):
-        if y < 560:
-            col = lerp(SKY_TOP, SKY_MID, y / 560)
-        else:
-            col = lerp(SKY_MID, SKY_LOW, (y - 560) / 464)
-        c.rect(0, s(y), s(1024), SS, col)
-    # Cheerful sun, top right: the rest of the sky is innocent.
-    cx, cy = s(888), s(128)
-    for k in range(12):
-        a = 2 * math.pi * k / 12 + 0.2
-        c.line(cx + s(92) * math.cos(a), cy + s(92) * math.sin(a),
-               cx + s(138) * math.cos(a), cy + s(138) * math.sin(a),
-               s(17), SUN)
-    c.circle(cx, cy, s(88), SUN)
-    c.circle(cx, cy, s(68), SUN_CORE)
-    # Two small innocent white clouds, far from the laundry.
-    for (x, y, r) in [(120, 96, 44), (612, 74, 36)]:
-        c.ellipse(s(x), s(y), s(r * 1.7), s(r * 0.62), (255, 255, 255))
-        c.circle(s(x - r * 0.7), s(y - r * 0.25), s(r * 0.62), (255, 255, 255))
-        c.circle(s(x + r * 0.55), s(y - r * 0.4), s(r * 0.78), (255, 255, 255))
+def ellipse(cx, cy, rx, ry, rgb):
+    cx, cy, rx, ry = cx * SS, cy * SS, rx * SS, ry * SS
+    for yy in range(int(cy - ry), int(cy + ry) + 1):
+        t = (yy - cy) / ry
+        if abs(t) <= 1:
+            dx = rx * math.sqrt(1.0 - t * t)
+            _span(yy, cx - dx, cx + dx, rgb)
 
 
-def draw_ground(c):
-    c.rect(0, s(880), s(1024), s(144), GRASS)
-    c.ellipse(s(512), s(905), s(640), s(70), GRASS)
-    for (x, y, r) in [(90, 960, 60), (430, 990, 80), (760, 955, 66),
-                      (980, 1000, 70)]:
-        c.ellipse(s(x), s(y), s(r), s(16), GRASS_DARK)
-    # A few fat grass tufts.
-    for x in (60, 210, 520, 660, 940):
-        for d in (-14, 0, 14):
-            c.line(s(x), s(1024), s(x + d), s(968), s(7), GRASS_DARK)
+def circle(cx, cy, r, rgb):
+    ellipse(cx, cy, r, r, rgb)
 
 
-def draw_guilty_cloud(c):
-    """One small dark cloud, parked precisely over the laundry."""
-    # Soft rim first, then the dark body: a cloud with intent.
-    for (x, y, rx, ry) in [(330, 196, 196, 66), (238, 168, 96, 62),
-                           (428, 162, 104, 68), (332, 138, 116, 66)]:
-        c.ellipse(s(x), s(y + 10), s(rx), s(ry), CLOUD_RIM)
-    for (x, y, rx, ry) in [(330, 188, 196, 66), (238, 160, 96, 62),
-                           (428, 154, 104, 68), (332, 130, 116, 66)]:
-        c.ellipse(s(x), s(y), s(rx), s(ry), CLOUD_DARK)
-    # Bumpy underside so it reads as a cloud, not a flying saucer.
-    for (x, r) in [(190, 52), (268, 64), (356, 70), (446, 58), (512, 44)]:
-        c.circle(s(x), s(216), s(r * 0.62), CLOUD_DARK)
-    # A lighter top highlight so the cloud reads as one fat lump.
-    c.ellipse(s(300), s(128), s(96), s(30), CLOUD_MID)
-    c.ellipse(s(424), s(120), s(54), s(26), CLOUD_MID)
+def poly(points, rgb):
+    pts = [(x * SS, y * SS) for x, y in points]
+    ys = [p[1] for p in pts]
+    for yy in range(int(min(ys)), int(max(ys)) + 1):
+        nodes = []
+        for i in range(len(pts)):
+            x1, y1 = pts[i]
+            x2, y2 = pts[(i + 1) % len(pts)]
+            if y1 != y2 and min(y1, y2) <= yy < max(y1, y2):
+                nodes.append(x1 + (yy - y1) * (x2 - x1) / (y2 - y1))
+        nodes.sort()
+        for i in range(0, len(nodes) - 1, 2):
+            _span(yy, nodes[i], nodes[i + 1], rgb)
 
 
-def raindrop(c, x, y, length=64, width=17):
-    """One fat first raindrop: teardrop head + motion streak."""
-    c.line(s(x + 10), s(y - length), s(x), s(y), s(width * 0.62), RAIN_LIGHT)
-    c.polygon([(s(x - width * 0.55), s(y + 6)), (s(x + width * 0.55), s(y + 6)),
-               (s(x + 4), s(y - length * 0.62))], RAIN)
-    c.ellipse(s(x), s(y + 8), s(width * 0.62), s(width * 0.8), RAIN)
-    c.ellipse(s(x - width * 0.2), s(y + 2), s(width * 0.2), s(width * 0.3),
-              RAIN_LIGHT)
+def thick_line(x1, y1, x2, y2, width, rgb):
+    dx, dy = x2 - x1, y2 - y1
+    length = math.hypot(dx, dy) or 1.0
+    nx, ny = -dy / length * width / 2, dx / length * width / 2
+    poly([(x1 + nx, y1 + ny), (x2 + nx, y2 + ny),
+          (x2 - nx, y2 - ny), (x1 - nx, y1 - ny)], rgb)
+    circle(x1, y1, width / 2, rgb)
+    circle(x2, y2, width / 2, rgb)
 
 
-def draw_rain(c):
-    # Rain falls ONLY under the guilty cloud, onto the fresh laundry.
-    drops = [(196, 330), (262, 292), (322, 352), (388, 300), (452, 340),
-             (232, 430), (356, 452), (486, 268), (168, 262), (512, 392)]
-    for (x, y) in drops:
-        raindrop(c, x, y)
+def polyline(points, width, rgb):
+    for i in range(len(points) - 1):
+        thick_line(points[i][0], points[i][1],
+                   points[i + 1][0], points[i + 1][1], width, rgb)
 
 
-def clothespin(c, x, y, angle=0.0):
-    dx, dy = math.sin(angle), math.cos(angle)
-    px, py = math.cos(angle), -math.sin(angle)
-    for side in (-1, 1):
-        c.polygon([
-            (s(x + px * 7 * side), s(y)),
-            (s(x + px * 7 * side + dx * 46), s(y + dy * 46)),
-            (s(x + px * 1 * side + dx * 46), s(y + dy * 46)),
-            (s(x + px * 1 * side), s(y)),
-        ], PIN)
-    c.circle(s(x + dx * 14), s(y + dy * 14), s(6), INK)
+def rrect(x, y, w, h, r, rgb):
+    rect(x + r, y, w - 2 * r, h, rgb)
+    rect(x, y + r, w, h - 2 * r, rgb)
+    for cx, cy in ((x + r, y + r), (x + w - r, y + r),
+                   (x + r, y + h - r), (x + w - r, y + h - r)):
+        circle(cx, cy, r, rgb)
 
 
-def draw_shirt(c):
-    """The star: one huge, just-hung, still-dry white shirt."""
-    # Sleeves first, then the body, so seams overlap cleanly.
-    c.polygon([(s(222), s(372)), (s(128), s(462)), (s(196), s(536)),
-               (s(232), s(472))], SHIRT)
-    c.polygon([(s(452), s(424)), (s(548), s(502)), (s(476), s(576)),
-               (s(448), s(512))], SHIRT)
-    body = [(222, 372), (452, 424), (478, 700), (198, 656)]
-    c.polygon([(s(x), s(y)) for x, y in body], SHIRT)
-    # Soft shading down one side + hem band, so white reads on sky.
-    c.polygon([(s(400), s(414)), (s(452), s(424)), (s(478), s(700)),
-               (s(428), s(692))], SHIRT_SHADE)
-    c.polygon([(s(198), s(622)), (s(474), s(666)), (s(478), s(700)),
-               (s(198), s(656))], SHIRT_SHADE)
-    # Bold outlines: the shirt must survive thumbnail size.
-    for pts in [[(222, 372), (128, 462), (196, 536), (232, 472)],
-                [(452, 424), (548, 502), (476, 576), (448, 512)],
-                body + [body[0]]]:
-        for i in range(len(pts) - 1):
-            c.line(s(pts[i][0]), s(pts[i][1]), s(pts[i + 1][0]),
-                   s(pts[i + 1][1]), s(9), SHIRT_LINE)
-    # Collar V, button placket, pocket.
-    c.polygon([(s(300), s(388)), (s(378), s(406)), (s(338), s(462))],
-              SHIRT_SHADE)
-    c.line(s(300), s(388), s(338), s(462), s(8), SHIRT_LINE)
-    c.line(s(378), s(406), s(338), s(462), s(8), SHIRT_LINE)
-    c.line(s(338), s(462), s(348), s(678), s(6), SHIRT_LINE)
-    for y in (500, 552, 604, 652):
-        c.circle(s(340 + (y - 462) * 0.046), s(y), s(9), (240, 120, 60))
-        c.circle(s(340 + (y - 462) * 0.046), s(y), s(4), INK)
-    c.polygon([(s(386), s(520)), (s(440), s(532)), (s(442), s(588)),
-               (s(388), s(576))], SHIRT_SHADE)
-    c.line(s(386), s(520), s(440), s(532), s(6), SHIRT_LINE)
-    # First wet spots blooming where the drops just landed.
-    for (x, y, rx, ry) in [(268, 452, 34, 22), (398, 470, 28, 18),
-                           (322, 560, 22, 15)]:
-        c.ellipse(s(x), s(y), s(rx), s(ry), WET)
-    # (Splash marks were tried and removed: at thumbnail size they read
-    # as decoration. Fat drops + wet spots already say "first rain".)
+def blend_ellipse(cx, cy, rx, ry, rgb, alpha):
+    cx, cy, rx, ry = cx * SS, cy * SS, rx * SS, ry * SS
+    for yy in range(int(cy - ry), int(cy + ry) + 1):
+        if yy < 0 or yy >= H:
+            continue
+        t = (yy - cy) / ry
+        if abs(t) > 1:
+            continue
+        dx = rx * math.sqrt(1.0 - t * t)
+        x0, x1 = max(0, int(cx - dx)), min(W - 1, int(cx + dx))
+        base = (yy * W + x0) * 3
+        for xx in range(x0, x1 + 1):
+            i = base + (xx - x0) * 3
+            BUF[i] = int(BUF[i] * (1 - alpha) + rgb[0] * alpha)
+            BUF[i + 1] = int(BUF[i + 1] * (1 - alpha) + rgb[1] * alpha)
+            BUF[i + 2] = int(BUF[i + 2] * (1 - alpha) + rgb[2] * alpha)
 
 
-def sock(c, x, y, color, stripe):
-    """One bright sock hanging by its cuff from the line."""
-    pts = [(x, y), (x + 44, y + 10), (x + 44, y + 96), (x + 78, y + 128),
-           (x + 70, y + 168), (x + 6, y + 150), (x, y + 96)]
-    c.polygon([(s(px), s(py)) for px, py in pts], color)
-    c.polygon([(s(x), s(y)), (s(x + 44), s(y + 10)), (s(x + 44), s(y + 34)),
-               (s(x), s(y + 24))], stripe)
-    c.polygon([(s(x + 4), s(y + 128)), (s(x + 74), s(y + 146)),
-               (s(x + 70), s(y + 168)), (s(x + 6), s(y + 150))], stripe)
-    for i in range(len(pts)):
-        a, b = pts[i], pts[(i + 1) % len(pts)]
-        c.line(s(a[0]), s(a[1]), s(b[0]), s(b[1]), s(7), INK)
+def write_png(path):
+    raw = bytearray()
+    for y in range(SIZE):
+        raw.append(0)
+        top, bot = (2 * y) * W * 3, (2 * y + 1) * W * 3
+        for x in range(SIZE):
+            i, j = top + 6 * x, bot + 6 * x
+            for c in range(3):
+                raw.append((BUF[i + c] + BUF[i + c + 3] +
+                            BUF[j + c] + BUF[j + c + 3] + 2) // 4)
 
-
-def draw_laundry(c):
-    # Left pole + diagonal line running down toward the owner's hand.
-    c.rect(s(52), s(300), s(26), s(600), POLE)
-    c.line(s(28), s(348), s(102), s(348), s(16), POLE)
-    c.circle(s(65), s(296), s(20), POLE)
-    # Small striped towel at the far end, hung moments ago.
-    c.polygon([(s(92), s(332)), (s(188), s(354)), (s(182), s(520)),
-               (s(90), s(498))], (255, 214, 64))
-    for i, col in enumerate([(238, 84, 70), (46, 180, 200), (238, 84, 70)]):
-        yy = 392 + i * 44
-        c.polygon([(s(91), s(yy)), (s(186), s(yy + 22)),
-                   (s(185), s(yy + 42)), (s(91), s(yy + 20))], col)
-    c.line(s(92), s(332), s(90), s(498), s(7), INK)
-    c.line(s(188), s(354), s(182), s(520), s(7), INK)
-    draw_shirt(c)
-    # Bright socks marching toward the owner: freshly hung, in order.
-    sock(c, 540, 438, (238, 64, 84), (255, 255, 255))
-    sock(c, 626, 458, (46, 190, 200), (255, 214, 64))
-    # The rope over everything, pins last so they grip visibly.
-    c.line(s(65), s(318), s(714), s(472), s(8), ROPE)
-    clothespin(c, 104, 326, 0.22)
-    clothespin(c, 176, 344, 0.22)
-    clothespin(c, 238, 358, 0.22)
-    clothespin(c, 436, 406, 0.22)
-    clothespin(c, 560, 434, 0.22)
-    clothespin(c, 646, 454, 0.22)
-
-
-def draw_basket(c):
-    """Laundry basket below: proof the load only just went out."""
-    for (x, y, rx, ry, col) in [(150, 812, 74, 34, (46, 190, 200)),
-                                (248, 806, 70, 36, (255, 150, 190)),
-                                (200, 788, 66, 32, (255, 255, 255))]:
-        c.ellipse(s(x), s(y), s(rx), s(ry), col)
-        c.outline_ellipse(s(x), s(y), s(rx), s(ry), s(6), INK)
-    c.polygon([(s(84), s(828)), (s(330), s(828)), (s(302), s(972)),
-               (s(112), s(972))], (196, 128, 64))
-    c.rect(s(72), s(812), s(270), s(30), (160, 100, 48))
-    for x in (140, 190, 240, 290):
-        c.line(s(x), s(848), s(x - 12), s(962), s(9), (160, 100, 48))
-    c.line(s(96), s(900), s(318), s(900), s(9), (160, 100, 48))
-    # Fold lines on the basket clothes so they read as laundry, not eggs.
-    c.line(s(150), s(788), s(252), s(788), s(7), SHIRT_LINE)
-    c.line(s(120), s(812), s(196), s(812), s(7), (30, 140, 155))
-    c.line(s(238), s(812), s(306), s(812), s(7), (225, 110, 155))
-    # First small puddle forming under the shirt.
-    c.ellipse(s(440), s(968), s(82), s(16), RAIN_LIGHT)
-    c.outline_ellipse(s(440), s(968), s(48), s(9), s(5), RAIN)
-    c.outline_ellipse(s(440), s(968), s(22), s(5), s(4), RAIN)
-
-
-def draw_owner(c):
-    """Big owner at right: pin still in hand, stare locked on the cloud."""
-    # Body in a coral top, cropped by the frame edge.
-    c.polygon([(s(712), s(1024)), (s(740), s(700)), (s(820), s(640)),
-               (s(960), s(660)), (s(1024), s(740)), (s(1024), s(1024))],
-              OWNER_TOP)
-    c.polygon([(s(740), s(700)), (s(820), s(640)), (s(862), s(1024)),
-               (s(712), s(1024))], OWNER_TOP_DARK)
-    # Neck + ears + big head. (Arm drawn last, over the cheek edge, so
-    # the hand and its clothespin stay visible against the sky.)
-    c.rect(s(822), s(566), s(64), s(96), SKIN_SHADE)
-    c.circle(s(700), s(452), s(34), SKIN)
-    c.circle(s(1006), s(452), s(34), SKIN)
-    c.ellipse(s(854), s(438), s(158), s(172), SKIN)
-    # Hair cap with a bun, swept back so the face carries the joke.
-    c.ellipse(s(862), s(330), s(162), s(104), HAIR)
-    c.circle(s(986), s(300), s(52), HAIR)
-    c.ellipse(s(854), s(452), s(146), s(158), SKIN)
-    c.ellipse(s(862), s(318), s(150), s(74), HAIR)
-    c.ellipse(s(854), s(378), s(140), s(66), SKIN)
-    # Raised brows: the exact second of realization.
-    c.line(s(726), s(408), s(796), s(386), s(15), INK)
-    c.line(s(856), s(386), s(928), s(404), s(15), INK)
-    # Wide eyes, pupils slid up-left toward the guilty cloud.
-    for cx in (762, 892):
-        c.ellipse(s(cx), s(452), s(40), s(46), (255, 255, 255))
-        c.outline_ellipse(s(cx), s(452), s(40), s(46), s(7), INK)
-        c.circle(s(cx - 16), s(434), s(17), INK)
-        c.circle(s(cx - 21), s(428), s(6), (255, 255, 255))
-    # Nose, flat stunned mouth, blush, one sweat drop.
-    c.line(s(828), s(470), s(814), s(516), s(9), SKIN_SHADE)
-    c.line(s(814), s(516), s(834), s(524), s(9), SKIN_SHADE)
-    c.line(s(788), s(568), s(872), s(562), s(13), INK)
-    c.ellipse(s(740), s(530), s(34), s(18), (255, 160, 150))
-    c.ellipse(s(936), s(528), s(34), s(18), (255, 160, 150))
-    # Raised arm, frozen mid-hang: the next clothespin never got used.
-    c.line(s(800), s(720), s(700), s(580), s(66), OWNER_TOP)
-    c.line(s(700), s(580), s(668), s(512), s(48), SKIN)
-    c.circle(s(664), s(500), s(36), SKIN)
-    c.outline_ellipse(s(664), s(500), s(36), s(36), s(6), INK)
-    clothespin(c, 624, 426, -0.55)
-
-
-def render():
-    c = Canvas(CW, CH)
-    draw_sky(c)
-    draw_ground(c)
-    draw_laundry(c)
-    draw_basket(c)
-    draw_owner(c)
-    draw_guilty_cloud(c)
-    draw_rain(c)
-    return c
-
-
-def downsample(c):
-    """Box-downsample the 2x canvas to 1024x1024 RGB bytes."""
-    src, sw = c.px, c.w
-    out = bytearray(W * H * 3)
-    for y in range(H):
-        r0 = (2 * y) * sw * 3
-        r1 = (2 * y + 1) * sw * 3
-        o = y * W * 3
-        for x in range(W):
-            i0 = r0 + 6 * x
-            i1 = r1 + 6 * x
-            for k in range(3):
-                out[o + 3 * x + k] = (src[i0 + k] + src[i0 + 3 + k] +
-                                      src[i1 + k] + src[i1 + 3 + k] + 2) // 4
-    return bytes(out)
-
-
-def png_bytes(rgb):
     def chunk(tag, data):
         return (struct.pack(">I", len(data)) + tag + data +
-                struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF))
+                struct.pack(">I", binascii.crc32(tag + data) & 0xFFFFFFFF))
 
-    raw = bytearray()
-    stride = W * 3
-    for y in range(H):
-        raw.append(0)
-        raw += rgb[y * stride:(y + 1) * stride]
-    ihdr = struct.pack(">IIBBBBB", W, H, 8, 2, 0, 0, 0)
-    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) +
-            chunk(b"IDAT", zlib.compress(bytes(raw), 9)) +
-            chunk(b"IEND", b""))
+    png = (b"\x89PNG\r\n\x1a\n" +
+           chunk(b"IHDR", struct.pack(">IIBBBBB", SIZE, SIZE, 8, 2, 0, 0, 0)) +
+           chunk(b"IDAT", zlib.compress(bytes(raw), 9)) +
+           chunk(b"IEND", b""))
+    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+    with open(path, "wb") as fh:
+        fh.write(png)
+    return len(png)
+
+
+# ---------------------------------------------------------------- scene
+B = 640            # the ruler-straight edge of the rain, in design pixels
+SKIN = (246, 192, 150)
+INK = (38, 40, 52)
+CREAM = (252, 246, 230)
+
+
+def line_y(x):
+    """Height of the sagging clothesline at x."""
+    return 292 + 30 * math.sin(math.pi * (x - 168) / 790.0)
+
+
+def pin(x, y, rgb=(240, 176, 64)):
+    rrect(x - 6, y - 16, 12, 30, 4, rgb)
+
+
+def shirt(x, w, rgb, wet=False):
+    """A T-shirt on the line; wet ones sag lower and hang limp."""
+    y = line_y(x + w / 2)
+    drop = 168 if wet else 138
+    tilt = 0 if wet else 10
+    poly([(x + 18, y), (x - 6, y + 44), (x + 26, y + 74),
+          (x + 30, y + drop), (x + w - 30 + tilt, y + drop - tilt),
+          (x + w - 26, y + 66), (x + w + 6, y + 40), (x + w - 18, y)],
+         rgb)
+    ellipse(x + w / 2, y + 4, 24, 13, tuple(max(0, c - 36) for c in rgb))
+    pin(x + 24, y)
+    pin(x + w - 24, y)
+    if wet:
+        for dx in (x + 44, x + w / 2, x + w - 44):
+            thick_line(dx, y + drop - 4, dx, y + drop + 26, 7,
+                       (170, 205, 235))
+            ellipse(dx, y + drop + 34, 8, 12, (170, 205, 235))
+
+
+def pants(x, w, rgb, wet=False):
+    y = line_y(x + w / 2)
+    drop = 196 if wet else 168
+    poly([(x, y), (x + w, y), (x + w - 6, y + drop), (x + w / 2 + 12, y + drop),
+          (x + w / 2, y + 74), (x + w / 2 - 12, y + drop), (x + 6, y + drop)],
+         rgb)
+    rect(x, y, w, 20, tuple(max(0, c - 34) for c in rgb))
+    pin(x + 16, y)
+    pin(x + w - 16, y)
+    if wet:
+        for dx in (x + 26, x + w - 26):
+            ellipse(dx, y + drop + 20, 8, 13, (170, 205, 235))
+
+
+def towel(x, w, rgb, stripe):
+    y = line_y(x + w / 2)
+    poly([(x, y), (x + w, y - 6), (x + w - 8, y + 150), (x + 12, y + 158)],
+         rgb)
+    poly([(x + 4, y + 108), (x + w - 6, y + 102), (x + w - 8, y + 128),
+          (x + 8, y + 134)], stripe)
+    pin(x + 14, y)
+    pin(x + w - 14, y - 4)
+
+
+def rain_streaks(count, seed):
+    """Rain, strictly right of the boundary -- never one drop left of it."""
+    for i in range(count):
+        x = B + 8 + ((i * 67 + seed * 131) % (1024 - B - 22))
+        y = (i * 149 + seed * 57) % 990
+        length = 30 + (i * 37 + seed * 11) % 28
+        assert x >= B, "rain must not cross into the sunny half"
+        thick_line(x, y, x - 7, y + length, 3.4, (178, 212, 240))
+
+
+def draw():
+    # ---- two skies, one straight edge ---------------------------------
+    vgrad(0, 0, B, 660, (86, 178, 240), (196, 234, 252))          # sunny
+    vgrad(B, 0, 1024 - B, 660, (84, 102, 124), (138, 158, 176))   # pouring
+    # sun, top left, rays stopping well short of the boundary
+    for ang in range(0, 360, 30):
+        dx, dy = math.cos(math.radians(ang)), math.sin(math.radians(ang))
+        thick_line(118 + dx * 78, 116 + dy * 78, 118 + dx * 112,
+                   116 + dy * 112, 13, (252, 196, 56))
+    circle(118, 116, 70, (255, 214, 74))
+    circle(118, 116, 58, (255, 226, 110))
+    circle(96, 106, 7, INK)                    # the sun is enjoying this
+    circle(140, 106, 7, INK)
+    polyline([(94, 132), (118, 148), (142, 132)], 7, INK)
+    blend_ellipse(76, 128, 15, 9, (252, 160, 120), 0.7)
+    blend_ellipse(160, 128, 15, 9, (252, 160, 120), 0.7)
+    # small white fair-weather clouds, sunny side only (no dark cloud
+    # parked over the laundry -- that angle is deliberately absent)
+    for cx, cy, s in ((330, 108, 1.0), (492, 168, 0.72)):
+        for dx, dy, r in ((-52, 8, 34), (0, -12, 46), (54, 10, 36)):
+            ellipse(cx + dx * s, cy + dy * s, r * s, r * 0.62 * s,
+                    (255, 255, 255))
+
+    # ---- fence and ground, split by the same edge ----------------------
+    rect(0, 622, B, 96, (196, 148, 96))
+    rect(B, 622, 1024 - B, 96, (104, 110, 118))
+    for fx in range(24, 1024, 64):
+        rect(fx, 610, 34, 118, (214, 166, 110) if fx < B else (118, 124, 132))
+    rect(0, 648, 1024, 12, (150, 108, 66))
+    rect(B, 648, 1024 - B, 12, (84, 90, 100))
+    vgrad(0, 718, B, 306, (104, 196, 92), (66, 156, 70))          # dry lawn
+    vgrad(B, 718, 1024 - B, 306, (62, 104, 84), (44, 78, 68))     # soaked
+    # grass tufts and flowers on the dry side
+    for i in range(46):
+        gx = 18 + (i * 53) % (B - 40)
+        gy = 760 + (i * 97) % 240
+        polyline([(gx, gy), (gx - 6, gy - 22)], 5, (52, 140, 60))
+        polyline([(gx + 8, gy), (gx + 14, gy - 18)], 5, (76, 168, 76))
+    for i, fc in enumerate(((240, 90, 110), (252, 200, 70), (250, 250, 250),
+                            (240, 90, 110), (252, 200, 70))):
+        fx, fy = (250, 330, 540, 96, 300)[i], (962, 928, 968, 986, 986)[i]
+        thick_line(fx, fy + 34, fx, fy, 6, (52, 140, 60))
+        for ang in range(0, 360, 72):
+            circle(fx + 13 * math.cos(math.radians(ang)),
+                   fy + 13 * math.sin(math.radians(ang)), 10, fc)
+        circle(fx, fy, 8, (252, 170, 40))
+    # puddles and splash rings on the wet side
+    for px, py, pr in ((700, 918, 74), (856, 972, 96), (962, 884, 58),
+                       (668, 1002, 52)):
+        blend_ellipse(px, py, pr, pr * 0.26, (168, 204, 232), 0.85)
+        blend_ellipse(px - pr * 0.3, py - 4, pr * 0.4, pr * 0.1,
+                      (226, 242, 252), 0.8)
+    for i in range(10):
+        sx = B + 30 + (i * 83) % (1024 - B - 60)
+        sy = 780 + (i * 61) % 220
+        ellipse(sx, sy, 17, 6, (196, 226, 250))
+        ellipse(sx, sy, 10, 3.5, (54, 92, 76))
+
+    # ---- house wall and porch, far left --------------------------------
+    rect(0, 250, 128, 560, (250, 226, 188))
+    poly([(-10, 262), (150, 196), (176, 250), (0, 316)], (196, 84, 64))
+    rect(28, 356, 72, 96, (150, 206, 238))
+    rect(28, 356, 72, 96, (150, 206, 238))
+    thick_line(64, 356, 64, 452, 7, CREAM)
+    thick_line(28, 404, 100, 404, 7, CREAM)
+    rrect(20, 348, 88, 112, 6, (214, 166, 110))
+    rect(28, 356, 72, 96, (150, 206, 238))
+    thick_line(64, 356, 64, 452, 7, CREAM)
+    thick_line(28, 404, 100, 404, 7, CREAM)
+    rect(0, 810, 212, 26, (170, 118, 72))      # porch deck
+    rect(0, 836, 212, 188, (146, 98, 58))
+    for px in range(18, 212, 44):
+        rect(px, 836, 5, 188, (122, 80, 46))
+
+    # ---- the dry cat on the porch, watching ----------------------------
+    ellipse(102, 756, 46, 56, (196, 102, 64))          # body
+    circle(102, 682, 40, (196, 102, 64))               # head
+    poly([(70, 660), (78, 618), (100, 648)], (196, 102, 64))
+    poly([(134, 660), (126, 618), (104, 648)], (196, 102, 64))
+    poly([(76, 652), (81, 630), (94, 646)], (202, 142, 122))
+    poly([(128, 652), (123, 630), (110, 646)], (202, 142, 122))
+    ellipse(102, 772, 28, 40, (204, 178, 148))         # chest
+    circle(86, 680, 6, INK)
+    circle(118, 680, 6, INK)
+    poly([(96, 694), (108, 694), (102, 702)], (172, 62, 72))
+    polyline([(102, 702), (102, 710), (90, 714)], 4, INK)
+    polyline([(102, 710), (114, 714)], 4, INK)
+    for sx in (-1, 1):                                # whiskers
+        thick_line(102 + sx * 18, 696, 102 + sx * 52, 688, 3.5, INK)
+        thick_line(102 + sx * 18, 704, 102 + sx * 52, 708, 3.5, INK)
+    polyline([(144, 792), (190, 800), (204, 756)], 17, (196, 102, 64))
+    thick_line(196, 776, 208, 744, 17, (166, 68, 44))  # tail tip
+    ellipse(74, 810, 24, 11, (196, 102, 64))
+    ellipse(130, 810, 24, 11, (196, 102, 64))
+
+    # ---- clothesline poles and line ------------------------------------
+    for px in (168, 958):
+        rect(px - 9, 282, 18, 620, (122, 84, 50) if px < B else (84, 82, 88))
+        thick_line(px - 44, 316, px + 44, 316, 13,
+                   (122, 84, 50) if px < B else (84, 82, 88))
+    rain_streaks(105, 1)                       # background rain layer
+    rope = [(168 + i * 20, line_y(168 + i * 20)) for i in range(40)]
+    polyline(rope, 6, (250, 250, 246))
+
+    # ---- dry laundry, sunny side: bright and fluttering -----------------
+    shirt(196, 118, (232, 62, 72))
+    towel(330, 92, (250, 204, 64), (232, 110, 60))
+    pants(432, 84, (58, 110, 200))
+
+    # ---- soaked laundry, rain side: dark, heavy, dripping ---------------
+    shirt(704, 112, (92, 116, 142), wet=True)
+    pants(828, 82, (64, 74, 96), wet=True)
+    y = line_y(932)
+    poly([(916, y), (954, y - 4), (950, y + 206), (918, y + 198)],
+         (168, 184, 200))                       # a grey, sodden sheet
+    pin(928, y)
+    pin(946, y - 2)
+    ellipse(934, y + 228, 8, 13, (170, 205, 235))
+
+    # ---- the owner, frozen on his stool in the sunshine -----------------
+    # stool
+    rrect(492, 796, 132, 24, 8, (170, 118, 72))
+    for lx in (508, 592):
+        poly([(lx, 820), (lx + 18, 820), (lx + 26, 918), (lx - 6, 918)],
+             (146, 98, 58))
+    rect(500, 872, 116, 13, (146, 98, 58))
+    # legs in shorts, feet on the stool
+    thick_line(528, 690, 522, 792, 34, SKIN)
+    thick_line(582, 690, 590, 792, 34, SKIN)
+    ellipse(516, 800, 30, 12, (232, 62, 72))
+    ellipse(596, 800, 30, 12, (232, 62, 72))
+    poly([(496, 618), (614, 618), (606, 706), (562, 706), (554, 656),
+          (546, 706), (504, 706)], (44, 92, 140))
+    # torso: teal shirt leaning toward the line
+    poly([(500, 632), (492, 512), (540, 478), (596, 492), (616, 632)],
+         (28, 164, 160))
+    poly([(500, 632), (492, 512), (516, 496), (524, 632)], (22, 138, 134))
+    # left arm down, still clutching a spare clothespin
+    thick_line(508, 522, 452, 628, 32, (28, 164, 160))
+    thick_line(452, 628, 438, 690, 26, SKIN)
+    circle(436, 700, 17, SKIN)
+    pin(436, 724)
+    # right arm stretched up to the boundary, hand inside the rain
+    thick_line(592, 512, 652, 424, 32, (28, 164, 160))
+    thick_line(652, 424, 646, 346, 26, SKIN)
+    circle(646, 338, 18, SKIN)
+    # head: shocked, staring up at the sock
+    circle(552, 446, 60, SKIN)
+    ellipse(552, 402, 62, 34, (66, 44, 32))            # hair
+    rect(492, 398, 120, 14, (66, 44, 32))
+    circle(532, 446, 8, INK)                           # wide eyes, up-right
+    circle(576, 442, 8, INK)
+    circle(535, 443, 3, (255, 255, 255))
+    circle(579, 439, 3, (255, 255, 255))
+    polyline([(512, 428), (536, 418), (556, 426)], 8, INK)   # raised brows
+    polyline([(562, 424), (586, 416), (600, 426)], 8, INK)
+    ellipse(556, 492, 15, 19, (146, 62, 56))           # open O mouth
+    ellipse(556, 500, 9, 10, (196, 96, 92))
+    blend_ellipse(502, 478, 17, 11, (250, 160, 140), 0.6)
+    blend_ellipse(604, 472, 15, 10, (250, 160, 140), 0.6)
+    # laundry basket at the stool's foot, still full of dry clothes
+    poly([(386, 902), (502, 902), (488, 982), (400, 982)], (240, 240, 246))
+    for bx in range(404, 496, 22):
+        thick_line(bx, 908, bx - 4, 976, 7, (190, 198, 214))
+    rect(380, 892, 128, 18, (58, 110, 200))
+    ellipse(424, 892, 36, 20, (250, 204, 64))
+    ellipse(468, 890, 32, 18, (232, 62, 72))
+
+    # ---- the last sock, pinned exactly on the edge of the rain ----------
+    sy = line_y(B)
+    poly([(622, sy), (664, sy), (664, sy + 82), (700, sy + 114),
+          (700, sy + 152), (658, sy + 152), (622, sy + 114)], CREAM)
+    rect(622, sy, 42, 20, (232, 62, 72))               # red cuff stripes
+    rect(622, sy + 30, 42, 13, (232, 62, 72))
+    pin(643, sy - 2)
+    circle(646, sy + 4, 16, SKIN)                      # hand gripping the pin
+    thick_line(634, sy + 14, 626, sy + 30, 9, SKIN)
+    thick_line(658, sy + 14, 664, sy + 30, 9, SKIN)
+    # first fat drops bursting on the sock and his hand
+    for dx, dy in ((688, sy + 128), (646, sy - 36)):
+        for ang in range(0, 360, 60):
+            thick_line(dx, dy, dx + 14 * math.cos(math.radians(ang)),
+                       dy + 14 * math.sin(math.radians(ang)), 4.5,
+                       (196, 226, 250))
+        circle(dx, dy, 7, (226, 242, 252))
+
+    rain_streaks(150, 2)                       # foreground rain layer
+    # the edge itself: a bright seam where sun meets downpour
+    rect(B - 2, 0, 4, 1024, (240, 250, 255))
 
 
 def main():
-    data = png_bytes(downsample(render()))
-    assert len(data) <= 1024 * 1024, len(data)
-    out = "/output/entry.png"
-    try:
-        os.makedirs("/output", exist_ok=True)
-    except OSError:
-        out = "entry.png"
-    try:
-        with open(out, "wb") as fh:
-            fh.write(data)
-    except OSError:
-        with open("entry.png", "wb") as fh:
-            fh.write(data)
-    print(f"wrote {out}: {len(data)} bytes, 1024x1024")
+    draw()
+    out = os.environ.get("ENTRY_OUT", "/output/entry.png")
+    size = write_png(out)
+    print("wrote %s (%d bytes, %dx%d)" % (out, size, SIZE, SIZE))
 
 
 if __name__ == "__main__":
     main()
-
